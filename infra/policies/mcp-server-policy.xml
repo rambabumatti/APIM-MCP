@@ -1,0 +1,82 @@
+<!--
+  MCP server-scope policy (applies to every tool on the server).
+  {{...}} tokens are APIM Named Values created by infra/main.bicep.
+
+  RULES FOR MCP POLICIES
+  - Never read context.Response.Body here: it buffers the response and breaks MCP streaming.
+  - If global diagnostics log payloads, set Frontend Response payload bytes to 0.
+-->
+<policies>
+  <inbound>
+    <base />
+
+    <!-- 1. Caller must present an Entra token for the MCP gateway audience, with the invoke role. -->
+    <validate-azure-ad-token tenant-id="{{mcp-tenant-id}}" header-name="Authorization"
+                             failed-validation-httpcode="401"
+                             failed-validation-error-message="Unauthorized. Acquire a token for the MCP gateway audience.">
+      <audiences>
+        <audience>{{mcp-audience}}</audience>
+      </audiences>
+      <required-claims>
+        <claim name="roles" match="any">
+          <value>Mcp.Tools.Invoke</value>
+        </claim>
+      </required-claims>
+    </validate-azure-ad-token>
+
+    <!-- 2. Who is calling: user (oid) and client app (azp / appid). Used for throttling and audit. -->
+    <set-variable name="callerOid"
+                  value="@(context.Request.Headers.GetValueOrDefault(&quot;Authorization&quot;, &quot;&quot;).AsJwt()?.Claims.GetValueOrDefault(&quot;oid&quot;, &quot;unknown&quot;))" />
+    <set-variable name="callerApp"
+                  value="@{
+                      var jwt = context.Request.Headers.GetValueOrDefault(&quot;Authorization&quot;, &quot;&quot;).AsJwt();
+                      return jwt?.Claims.GetValueOrDefault(&quot;azp&quot;, jwt?.Claims.GetValueOrDefault(&quot;appid&quot;, &quot;unknown&quot;)) ?? &quot;unknown&quot;;
+                  }" />
+
+    <!-- 3. Per-caller throttling and daily quota (agents loop; protect the backend). -->
+    <rate-limit-by-key calls="{{mcp-rate-limit-calls}}" renewal-period="60"
+                       counter-key="@((string)context.Variables[&quot;callerOid&quot;])"
+                       remaining-calls-header-name="x-ratelimit-remaining" />
+    <quota-by-key calls="{{mcp-daily-quota}}" renewal-period="86400"
+                  counter-key="@((string)context.Variables[&quot;callerOid&quot;])" />
+
+    <!-- 4. Correlation id flows to the backend and back to the client. -->
+    <set-variable name="correlationId"
+                  value="@(context.Request.Headers.GetValueOrDefault(&quot;x-correlation-id&quot;, context.RequestId.ToString()))" />
+    <set-header name="x-correlation-id" exists-action="override">
+      <value>@((string)context.Variables["correlationId"])</value>
+    </set-header>
+
+    <!-- 5. Audit trace (goes to Application Insights / Azure Monitor when a logger is attached). -->
+    <trace source="mcp-gateway" severity="information">
+      <message>MCP tool call</message>
+      <metadata name="mcp-server" value="@(context.Api.Name)" />
+      <metadata name="caller-oid" value="@((string)context.Variables[&quot;callerOid&quot;])" />
+      <metadata name="caller-app" value="@((string)context.Variables[&quot;callerApp&quot;])" />
+      <metadata name="correlation-id" value="@((string)context.Variables[&quot;correlationId&quot;])" />
+    </trace>
+  </inbound>
+
+  <backend>
+    <base />
+  </backend>
+
+  <outbound>
+    <base />
+    <set-header name="x-correlation-id" exists-action="override">
+      <value>@((string)context.Variables["correlationId"])</value>
+    </set-header>
+  </outbound>
+
+  <on-error>
+    <base />
+    <!-- Tell MCP clients how to authenticate instead of returning a bare 401. -->
+    <choose>
+      <when condition="@(context.Response.StatusCode == 401)">
+        <set-header name="WWW-Authenticate" exists-action="override">
+          <value>Bearer realm="mcp-gateway", error="invalid_token"</value>
+        </set-header>
+      </when>
+    </choose>
+  </on-error>
+</policies>

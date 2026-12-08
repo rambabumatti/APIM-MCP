@@ -1,0 +1,145 @@
+openapi: 3.0.1
+# ---------------------------------------------------------------------------
+# CONTRACT-FIRST: this file is the source of truth for the MCP tools.
+# APIM imports it as a REST API; each operation listed in infra/main.bicep
+# becomes an MCP tool. Summaries, descriptions and parameter docs are what
+# the LLM reads when deciding whether and how to call a tool, so write them
+# for a model: say WHEN to use the operation, the id formats, and limits.
+# ---------------------------------------------------------------------------
+info:
+  title: Reinsurance Read API
+  version: 1.0.0
+  description: Read-only access to reinsurance treaties and the claims ceded under them.
+paths:
+  /treaties/{treatyId}:
+    get:
+      operationId: get-treaty
+      summary: Get full details of one reinsurance treaty by id.
+      description: >-
+        Use when you already know the treaty id (format TRT-YYYY-NNNN). Returns limit, retention,
+        cession percent (quota share only), currency, dates, status and underwriter. If you only
+        know the cedent or line of business, call search-treaties first.
+      parameters:
+        - name: treatyId
+          in: path
+          required: true
+          description: Treaty identifier, e.g. TRT-2026-0001.
+          schema: { type: string, pattern: '^TRT-\d{4}-\d{4}$' }
+      responses:
+        '200':
+          description: The treaty.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Treaty' }
+        '404':
+          description: No treaty with that id.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /treaties:
+    get:
+      operationId: search-treaties
+      summary: Find reinsurance treaties by cedent, line of business, inception year or status.
+      description: >-
+        Returns compact summaries (newest inception first). Text filters are case-insensitive
+        "contains" matches. Results are capped by 'top' (max 50); if 'truncated' is true, narrow the filters.
+      parameters:
+        - { name: cedent, in: query, required: false, description: Ceding company name or part of it., schema: { type: string } }
+        - { name: lineOfBusiness, in: query, required: false, description: 'e.g. Property Cat, Marine, Aviation Hull, Casualty.', schema: { type: string } }
+        - { name: inceptionYear, in: query, required: false, description: Four-digit inception year., schema: { type: integer, minimum: 1990, maximum: 2100 } }
+        - { name: status, in: query, required: false, schema: { $ref: '#/components/schemas/TreatyStatus' } }
+        - { name: top, in: query, required: false, description: Max rows to return (1-50, default 20)., schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        '200':
+          description: Matching treaties.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TreatySummaryPage' }
+        '400':
+          description: Invalid filter.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /claims:
+    get:
+      operationId: search-claims
+      summary: Search claims ceded under reinsurance treaties.
+      description: >-
+        At least one filter is required. Returns incurred, paid and outstanding reserve per claim,
+        largest incurred first. Dates are ISO yyyy-MM-dd. Amounts are in the claim's own currency;
+        do not sum across currencies.
+      parameters:
+        - { name: treatyId, in: query, required: false, description: Restrict to one treaty (TRT-YYYY-NNNN)., schema: { type: string } }
+        - { name: status, in: query, required: false, schema: { $ref: '#/components/schemas/ClaimStatus' } }
+        - { name: lossDateFrom, in: query, required: false, description: Earliest loss date (inclusive)., schema: { type: string, format: date } }
+        - { name: lossDateTo, in: query, required: false, description: Latest loss date (inclusive)., schema: { type: string, format: date } }
+        - { name: minIncurred, in: query, required: false, description: Only claims with incurred >= this amount., schema: { type: number } }
+        - { name: top, in: query, required: false, description: Max rows to return (1-50, default 20)., schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        '200':
+          description: Matching claims.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClaimPage' }
+        '400':
+          description: Missing or invalid filter.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+components:
+  schemas:
+    TreatyStatus: { type: string, enum: [Draft, Bound, Expired, Cancelled] }
+    ClaimStatus: { type: string, enum: [Open, Reserved, Paid, Closed] }
+    Problem:
+      type: object
+      properties:
+        title: { type: string }
+        detail: { type: string, description: How to recover from the error. }
+    Treaty:
+      type: object
+      properties:
+        treatyId: { type: string }
+        cedent: { type: string }
+        lineOfBusiness: { type: string }
+        treatyType: { type: string, description: 'e.g. Quota Share, Excess of Loss' }
+        inceptionDate: { type: string, format: date }
+        expiryDate: { type: string, format: date }
+        currency: { type: string }
+        limit: { type: number }
+        retention: { type: number }
+        cessionPercent: { type: number, nullable: true }
+        status: { $ref: '#/components/schemas/TreatyStatus' }
+        underwriter: { type: string }
+    TreatySummary:
+      type: object
+      properties:
+        treatyId: { type: string }
+        cedent: { type: string }
+        lineOfBusiness: { type: string }
+        treatyType: { type: string }
+        inceptionDate: { type: string, format: date }
+        status: { $ref: '#/components/schemas/TreatyStatus' }
+    TreatySummaryPage:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/TreatySummary' } }
+        returnedCount: { type: integer }
+        truncated: { type: boolean, description: True when more rows matched than were returned. }
+    Claim:
+      type: object
+      properties:
+        claimId: { type: string }
+        treatyId: { type: string }
+        lossDate: { type: string, format: date }
+        lossDescription: { type: string }
+        currency: { type: string }
+        incurred: { type: number }
+        paid: { type: number }
+        outstandingReserve: { type: number }
+        status: { $ref: '#/components/schemas/ClaimStatus' }
+    ClaimPage:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Claim' } }
+        returnedCount: { type: integer }
+        truncated: { type: boolean }

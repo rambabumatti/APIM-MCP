@@ -1,0 +1,29 @@
+<!--
+  Policy on the backing REST API (the one imported from the OpenAPI contract).
+  APIM calls the backend with its own managed identity, so the caller's token
+  never reaches the backend and the backend trusts only the gateway.
+-->
+<policies>
+  <inbound>
+    <base />
+    <!-- Strip the caller's token before forwarding. -->
+    <set-header name="Authorization" exists-action="delete" />
+    <authentication-managed-identity resource="{{backend-app-id-uri}}" />
+  </inbound>
+  <backend>
+    <!-- Retry transient backend failures; GET-only API so retries are safe. -->
+    <retry condition="@(context.Response.StatusCode >= 500 || context.Response.StatusCode == 429)"
+           count="2" interval="1" delta="1" max-interval="5" first-fast-retry="false">
+      <forward-request timeout="30" />
+    </retry>
+  </backend>
+  <outbound>
+    <base />
+    <!-- Don't leak backend implementation headers to agents. -->
+    <set-header name="Server" exists-action="delete" />
+    <set-header name="X-Powered-By" exists-action="delete" />
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>
